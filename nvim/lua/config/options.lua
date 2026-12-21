@@ -37,6 +37,8 @@ opt.scrolloff = 8
 --
 -- opt.vim_markdown_conceal = 0
 --
-vim.g.mkdp_browser = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+if vim.fn.has("mac") == 1 then
+  vim.g.mkdp_browser = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+end
 
 vim.g.lazygit_config = false

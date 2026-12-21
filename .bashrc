@@ -12,32 +12,41 @@ set -o vi
 bind -x '"\C-l":clear'
 # ~~~~~~~~~~~~~~~ Environment Variables ~~~~~~~~~~~~~~~~~~~~~~~~
 
-export VISUAL=vim
-export EDITOR=vim
+export VISUAL=nvim
+export EDITOR=nvim
 
 # config
-export BROWSER="chrome"
+if [[ "$OSTYPE" == darwin* ]]; then
+  export BROWSER="open"
+else
+  export BROWSER="xdg-open"
+fi
 
 # directories
 export REPOS="$HOME/warzone/repos"
 export GITUSER="arun-var"
 export GHREPOS="$REPOS/github.com/$GITUSER"
-export DOTFILES="$GHREPOS/dotfiles"
+# Follow the ~/.bashrc symlink, so the repo can live anywhere
+DOTFILES="$(readlink "${BASH_SOURCE[0]}")"
+export DOTFILES="${DOTFILES%/*}"
 export LAB="$GHREPOS/lab"
 export SCRIPTS="$DOTFILES/scripts"
 
 # Go related. In general all executables and scripts go in .local/bin
 export GOBIN="$HOME/.local/bin"
 export GOPRIVATE="github.com/$GITUSER/*,gitlab.com/$GITUSER/*"
-export GOPATH="/usr/local/go/bin/"
-#export GOPATH="$HOME/go/"
+export GOPATH="$HOME/go"
 
 # get rid of mail notifications on MacOS
 unset MAILCHECK
 
 # ~~~~~~~~~~~~~~~ Path configuration ~~~~~~~~~~~~~~~~~~~~~~~~
 
-PATH="${PATH:+${PATH}:}"$SCRIPTS":"$HOME"/.local/bin:"$GOPATH # appending
+# Prepended, so the versions installed by setup win over the system ones
+case ":$PATH:" in
+*":$HOME/.local/bin:$SCRIPTS:"*) ;;
+*) export PATH="$HOME/.local/bin:$SCRIPTS:$PATH" ;;
+esac
 
 # ~~~~~~~~~~~~~~~ History ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -72,30 +81,36 @@ clone() {
 } && export -f clone
 
 # ~~~~~~~~~~~~~~~ SSH ~~~~~~~~~~~~~~~~~~~~~~~~
-# SSH Script from arch wiki
 
-if ! pgrep -u "$USER" ssh-agent >/dev/null; then
-  ssh-agent >"$XDG_RUNTIME_DIR/ssh-agent.env"
-fi
-if [[ ! "$SSH_AUTH_SOCK" ]]; then
+# macOS and most Linux desktops already provide an agent. Otherwise share a
+# single one between all shells.
+if [[ -z "$SSH_AUTH_SOCK" && "$OSTYPE" == linux* && -n "$XDG_RUNTIME_DIR" ]]; then
+  if ! pgrep -u "$USER" -x ssh-agent >/dev/null || [[ ! -f "$XDG_RUNTIME_DIR/ssh-agent.env" ]]; then
+    (umask 077 && ssh-agent -s >"$XDG_RUNTIME_DIR/ssh-agent.env")
+  fi
   source "$XDG_RUNTIME_DIR/ssh-agent.env" >/dev/null
 fi
 
-# Only run on Ubuntu
-
-if [[ $(grep -E "^(ID|NAME)=" /etc/os-release | grep -q "ubuntu")$? == 0 ]]; then
-  eval "$(ssh-agent -s)" >/dev/null
-  [ -f ~/.fzf.bash ] && source ~/.fzf.bash
-  eval "$(fzf --bash)"
+# Add the key once, when the agent has none (ssh-add -l exits with 1)
+if [[ -f ~/.ssh/id_rsa ]]; then
+  ssh-add -l &>/dev/null
+  [[ $? == 1 ]] && ssh-add -q ~/.ssh/id_rsa
 fi
-
-ssh-add -q ~/.ssh/id_rsa
 
 # ~~~~~~~~~~~~~~~ Prompt ~~~~~~~~~~~~~~~~~~~~~~~~
 
 # Moved to starship 20-03-2024 for all my prompt needs.
 
-eval "$(starship init bash)"
+command -v starship >/dev/null && eval "$(starship init bash)"
+
+# ~~~~~~~~~~~~~~~ Completion ~~~~~~~~~~~~~~~~~~~~~~~~
+
+for completion in \
+  "$HOMEBREW_PREFIX/etc/profile.d/bash_completion.sh" \
+  /usr/share/bash-completion/bash_completion; do
+  [[ -r "$completion" ]] && source "$completion" && break
+done
+unset completion
 
 # ~~~~~~~~~~~~~~~ Aliases ~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -108,7 +123,7 @@ alias ..="cd .."
 
 # Repos
 
-alias dot='cd $GHREPOS/dotfiles'
+alias dot='cd $DOTFILES'
 alias repos='cd $REPOS'
 #alias ghrepos='cd $GHREPOS'
 #alias cdgo='cd $GHREPOS/go/'
@@ -116,7 +131,11 @@ alias repos='cd $REPOS'
 alias c="clear"
 
 # ls
-alias ls='ls --color=auto'
+if [[ "$OSTYPE" == darwin* ]]; then
+  alias ls='ls -G'
+else
+  alias ls='ls --color=auto'
+fi
 alias ll='ls -la'
 # alias la='exa -laghm@ --all --icons --git --color=always'
 alias la='ls -lathr'
@@ -148,8 +167,10 @@ alias sbr='source ~/.bashrc'
 
 # kubectl
 alias k='kubectl'
-source <(kubectl completion bash)
-complete -o default -F __start_kubectl k
+if command -v kubectl >/dev/null; then
+  source <(kubectl completion bash)
+  complete -o default -F __start_kubectl k
+fi
 alias kgp='kubectl get pods'
 #alias kc='kubectx'
 #alias kn='kubens'
@@ -172,25 +193,13 @@ alias fp="fzf --preview 'bat --style=numbers --color=always --line-range :500 {}
 # search for a file with fzf and open it in vim
 #alias vf='v $(fp)'
 
-# sourcing
-#source "$HOME/.privaterc"
+# ~~~~~~~~~~~~~~~ Tool integration ~~~~~~~~~~~~~~~~~~~~~~~~
 
-if [[ "$OSTYPE" == "darwin"* ]]; then
-  source "$HOME/.fzf.bash"
-  # echo "I'm on Mac!"
+command -v fzf >/dev/null && eval "$(fzf --bash)"
+command -v direnv >/dev/null && eval "$(direnv hook bash)"
 
-  # brew bash completion
-  [[ -r "/opt/homebrew/etc/profile.d/bash_completion.sh" ]] && . "/opt/homebrew/etc/profile.d/bash_completion.sh"
-else
-  #	source /usr/share/fzf/key-bindings.bash
-  #	source /usr/share/fzf/completion.bash
-
-  # The first one worked on Ubuntu, the eval one on Fedora. Keeping for reference.
-  [ -f ~/.fzf.bash ] && source ~/.fzf.bash
-  eval "$(fzf --bash)"
-fi
-
-export PATH="$PATH:/opt/nvim-linux64/bin"
+# Machine-specific settings that don't belong in the repo
+[[ -f "$HOME/.privaterc" ]] && source "$HOME/.privaterc"
 
 # Only needed for npm install on WSL
 #export NVM_DIR="$HOME/.config/nvm"

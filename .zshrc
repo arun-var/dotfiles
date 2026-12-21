@@ -14,20 +14,19 @@ elif [[ "$OSTYPE" == linux* ]]; then
   IS_LINUX=true
 fi
 
-# Terminal and Browser
+# Browser
 if $IS_MACOS; then
-  export TERM="xterm-256color"
   export BROWSER="open"
 else
-  export TERM="tmux-256color"
-  export BROWSER="firefox"
+  export BROWSER="xdg-open"
 fi
 
 # Directories
 export REPOS="$HOME/warzone/repos"
 export GITUSER="arun-var"
 export GHREPOS="$REPOS/github.com/$GITUSER"
-export DOTFILES="$GHREPOS/dotfiles"
+# Follow the ~/.zshrc symlink, so the repo can live anywhere
+export DOTFILES="${${(%):-%x}:A:h}"
 export SCRIPTS="$DOTFILES/scripts"
 export ICLOUD="$HOME/icloud"
 
@@ -140,7 +139,7 @@ alias t="tmux"
 alias icloud="cd $ICLOUD"
 
 # Repos
-alias dot="cd $GHREPOS/dotfiles"
+alias dot="cd $DOTFILES"
 alias repos="cd $REPOS"
 alias ghrepos="cd $GHREPOS"
 alias gr="ghrepos"
@@ -163,7 +162,7 @@ alias lastmod='find . -type f -not -path "*/\.*" -exec ls -lrt {} +'
 if $IS_MACOS; then
   alias update="brew update && brew upgrade"
 else
-  alias syu="sudo pacman -Syu"
+  alias update="sudo apt update && sudo apt upgrade"
 fi
 
 # Git / GitHub

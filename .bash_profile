@@ -1,21 +1,14 @@
-# Only run on macOS
-
-if [[ "$OSTYPE" == "darwin"* ]]; then
-  # needed for brew
-  eval "$(/opt/homebrew/bin/brew shellenv)"
+# Homebrew, on Apple Silicon or Intel Macs
+if [[ "$OSTYPE" == darwin* ]]; then
+  for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [[ -x "$brew" ]] && eval "$("$brew" shellenv)" && break
+  done
+  unset brew
 fi
 
-# Only run these on Ubuntu and Fedora
+export XDG_CONFIG_HOME="$HOME/.config"
 
-#if [[ $(grep -E "^(ID|NAME)=" /etc/os-release | grep -Eq "ubuntu|fedora")$? == 0 ]]; then
-# needed for brew to work
-#	eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-#fi
+# Nix
+[[ -e "$HOME/.nix-profile/etc/profile.d/nix.sh" ]] && source "$HOME/.nix-profile/etc/profile.d/nix.sh"
 
-if [ -r ~/.bashrc ]; then
-  source ~/.bashrc
-fi
-
-export XDG_CONFIG_HOME="$HOME"/.config
-
-if [ -e /home/arun/.nix-profile/etc/profile.d/nix.sh ]; then . /home/arun/.nix-profile/etc/profile.d/nix.sh; fi # added by Nix installer
+[[ -r ~/.bashrc ]] && source ~/.bashrc

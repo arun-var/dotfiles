@@ -1,487 +1,500 @@
 #!/usr/bin/env bash
+#
+# Sets up these dotfiles and the tools they need on macOS or Linux.
+# Safe to re-run: finished steps are skipped, and files that are in the way are
+# backed up. Run ./setup --help for options.
+#
+# Keep this compatible with bash 3.2, which is what macOS ships: no associative
+# arrays, no ${var,,}, no mapfile.
 
-set -e # Exit on error
+# Versions of the tools installed from upstream releases on Linux. Bump a value
+# and re-run to upgrade. On macOS, Homebrew installs its current stable version.
+NEOVIM_VERSION="0.13.0"
+FZF_VERSION="0.76.0"
+RIPGREP_VERSION="16.0.0"
+GO_VERSION="1.27.5"
+NODE_VERSION="26.15.1" # LTS
+UV_VERSION="0.14.0"
+GH_VERSION="2.108.0"
+LAZYGIT_VERSION="0.68.0"
+DIRENV_VERSION="2.38.2"
+YQ_VERSION="4.55.1"
+KUBECTL_VERSION="1.38.0"
+KUBECTX_VERSION="0.11.0"
+TREE_SITTER_VERSION="0.27.3" # needed by nvim-treesitter
+STARSHIP_VERSION="1.28.1"    # bash prompt
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+# Used on both platforms
+PURE_VERSION="1.28.5"       # zsh prompt
+ALACRITTY_VERSION="0.17.0"  # macOS only, Linux uses the distro package
 
-# Base directories
-export XDG_CONFIG_HOME="$HOME/.config"
-export DOTFILES_DIR="$PWD"
+DEFAULT_SHELL="bash"
 
-# Version definitions
-declare -A VERSIONS=(
-  ["neovim"]="0.11.5"
-  ["fzf"]="0.66.1"
-  ["go"]="1.23.2"
-  ["hugo"]="0.136.5"
-  ["kubernetescli"]="1.30"
-  ["kubecontext"]="0.9.5"
-  ["ripgrep"]="14.1.0"
-  ["gh"]="2.44.1"
-  ["lazygit"]="0.40.2"
-  ["tmux"]="3.3a"
-  ["direnv"]="2.34.0"
-  ["alacritty"]="0.13.1"
-  ["pure"]="1.22.0"
-)
+DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="$HOME/.config"
+BIN_DIR="$HOME/.local/bin"
+OPT_DIR="$HOME/.local/opt"
 
-# Log functions
-log_info() {
-  echo -e "${GREEN}[INFO]${NC} $1"
+FAILED=()
+
+log_info() { printf '\033[0;32m[INFO]\033[0m %s\n' "$1"; }
+log_warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$1"; }
+log_error() { printf '\033[0;31m[ERROR]\033[0m %s\n' "$1" >&2; }
+log_skip() { printf '\033[0;34m[SKIP]\033[0m %s\n' "$1"; }
+
+command_exists() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+  cat <<USAGE
+Usage: ./setup [options]
+
+  --shell bash|zsh   Shell to configure and make the login shell (default: $DEFAULT_SHELL)
+  --links-only       Only link the config files, install nothing
+  -h, --help         Show this help
+USAGE
 }
 
-log_warn() {
-  echo -e "${YELLOW}[WARN]${NC} $1"
-}
-
-log_error() {
-  echo -e "${RED}[ERROR]${NC} $1"
-}
-
-log_skip() {
-  echo -e "${BLUE}[SKIP]${NC} $1"
-}
-
-# Check if a command exists
-command_exists() {
-  command -v "$1" >/dev/null 2>&1
-}
-
-# Check if a package is installed via apt
-apt_package_installed() {
-  dpkg -l "$1" 2>/dev/null | grep -q ^.i
-}
-
-# Check if a package is installed via brew
-brew_package_installed() {
-  brew list "$1" >/dev/null 2>&1
-}
-
-# Check if a cask is installed via brew
-brew_cask_installed() {
-  brew list --cask "$1" >/dev/null 2>&1
-}
-
-# Git clone specific version or pull if repo exists
-git_clone_or_pull() {
-  local repo="$1"
-  local dest="$2"
-  local version="$3"
-
-  if [ -d "$dest" ]; then
-    log_info "Checking for updates in $dest"
-    cd "$dest"
-    if [ -n "$version" ]; then
-      current_version=$(git describe --tags --abbrev=0 2>/dev/null || echo "none")
-      if [ "$current_version" != "$version" ]; then
-        log_info "Updating to version $version..."
-        git fetch --tags
-        git checkout "v${version}" || git checkout "${version}"
-      else
-        log_skip "$dest is at correct version $version"
-      fi
-    else
-      local changes=$(git remote update && git status -uno | grep -c "Your branch is behind")
-      if [ "$changes" -gt 0 ]; then
-        log_info "Updates available for $dest, pulling changes..."
-        git pull
-      else
-        log_skip "$dest is up to date"
-      fi
-    fi
-    cd - >/dev/null
-  else
-    log_info "Cloning $repo to $dest"
-    git clone "$repo" "$dest"
-    if [ -n "$version" ]; then
-      cd "$dest"
-      git checkout "v${version}" || git checkout "${version}"
-      cd - >/dev/null
-    fi
+# Run a step and remember it if it fails, so one failure doesn't stop the rest
+step() {
+  local name="$1"
+  shift
+  if ! "$@"; then
+    log_error "$name failed, continuing"
+    FAILED+=("$name")
   fi
 }
 
-# Check OS type
-detect_os() {
-  if [[ "$OSTYPE" == "darwin"* ]]; then
-    echo "macos"
-  elif [[ -f "/etc/os-release" ]]; then
-    source /etc/os-release
-    echo "${ID,,}" # Convert to lowercase
-  else
-    echo "unknown"
-  fi
-}
+# ~~~~~~~~~~~~~~~ Platform ~~~~~~~~~~~~~~~~~~~~~~~~
 
-# Create required directories
-create_directories() {
-  log_info "Checking directories..."
-  local directories=(
-    "$XDG_CONFIG_HOME/alacritty"
-    "$XDG_CONFIG_HOME/alacritty/themes"
-    "$XDG_CONFIG_HOME/skhd"
-    "$XDG_CONFIG_HOME/k9s"
-    "$XDG_CONFIG_HOME/nvim"
-    "$HOME/.zsh"
-    "$HOME/.local/share/fonts"
-    "$HOME/.local/bin"
-  )
-
-  for dir in "${directories[@]}"; do
-    if [ ! -d "$dir" ]; then
-      mkdir -p "$dir"
-      log_info "Created directory: $dir"
-    else
-      log_skip "Directory already exists: $dir"
-    fi
-  done
-}
-
-# Create symbolic links
-create_symlinks() {
-  log_info "Checking symbolic links..."
-  local items=(
-    "alacritty.toml:$XDG_CONFIG_HOME/alacritty/alacritty.toml"
-    ".inputrc:$HOME/.inputrc"
-    ".tmux.conf:$HOME/.tmux.conf"
-    "nvim:$XDG_CONFIG_HOME/nvim"
-    ".zprofile:$HOME/.zprofile"
-    ".zshrc:$HOME/.zshrc"
-    "k9s/skin.yml:$XDG_CONFIG_HOME/k9s/skin.yml"
-  )
-
-  for item in "${items[@]}"; do
-    IFS=':' read -r source target <<<"$item"
-
-    if [ ! -e "$DOTFILES_DIR/$source" ]; then
-      log_error "Source file does not exist: $source"
-      continue
-    fi
-
-    if [ -L "$target" ] && [ "$(readlink "$target")" = "$DOTFILES_DIR/$source" ]; then
-      log_skip "Symlink already exists and is correct: $target"
-      continue
-    fi
-
-    if [ -L "$target" ]; then
-      log_info "Removing existing symlink $target"
-      unlink "$target"
-    elif [ -d "$target" ]; then
-      log_warn "$target is a directory. Skipping..."
-      continue
-    elif [ -e "$target" ]; then
-      log_warn "$target exists. Creating backup..."
-      mv "$target" "$target.backup"
-    fi
-
-    ln -s "$DOTFILES_DIR/$source" "$target"
-    log_info "Created symlink for $source"
-  done
-}
-
-# Install Homebrew
-install_homebrew() {
-  if ! command_exists brew; then
-    log_info "Installing Homebrew..."
-    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  else
-    log_skip "Homebrew already installed"
-  fi
-
-  # Detect and initialize Homebrew path
-  if [[ "$1" == "macos" ]]; then
-    if [[ $(uname -m) == "arm64" ]]; then
-      # Apple Silicon
-      if [ -f "/opt/homebrew/bin/brew" ]; then
-        eval "$(/opt/homebrew/bin/brew shellenv)"
-      else
-        log_error "Expected Homebrew at /opt/homebrew not found."
-      fi
-    else
-      # Intel Mac
-      if [ -f "/usr/local/bin/brew" ]; then
-        eval "$(/usr/local/bin/brew shellenv)"
-      else
-        log_error "Expected Homebrew at /usr/local not found."
-      fi
-    fi
-  else
-    # Linuxbrew
-    if [ -f "/home/linuxbrew/.linuxbrew/bin/brew" ]; then
-      eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-    else
-      log_error "Expected Homebrew at /home/linuxbrew/.linuxbrew not found."
-    fi
-  fi
-}
-
-# Install macOS packages with version pinning
-install_macos_packages() {
-  log_info "Checking macOS packages..."
-
-  if [[ $(uname -m) == 'arm64' ]]; then
-    if ! pgrep oahd >/dev/null 2>&1; then
-      log_info "Installing Rosetta 2..."
-      softwareupdate --install-rosetta --agree-to-license
-    else
-      log_skip "Rosetta 2 already installed"
-    fi
-  fi
-
-  # Define packages to install with versions
-  local brew_packages=(
- #   "amethyst"
- #   "fzf@${VERSIONS[fzf]}"
-     "fzf"
- #   "neovim@${VERSIONS[neovim]}"
-     "neovim"
-#    "exa"
-#    "go@${VERSIONS[go]}"
-#    "hugo@${VERSIONS[hugo]}"
-    "bash-completion@2"
-    "newsboat"
-#    "kubernetes-cli@${VERSIONS[kubernetescli]}"
-    "kubernetes-cli"
-#    "kubecontext@${VERSIONS[kubecontext]}"
-    "kubecontext"
-#    "ripgrep@${VERSIONS[ripgrep]}"
-    "ripgrep"
-#    "gh@${VERSIONS[gh]}"
-    "gh"
-#    "lazygit@${VERSIONS[lazygit]}"
-    "lazygit"
-#    "tmux@${VERSIONS[tmux]}"
-    "tmux"
-#    "direnv@${VERSIONS[direnv]}"
-    "direnv"
-    "reattach-to-user-namespace"
-    "gnupg"
-  )
-
-  local cask_packages=(
-    "alacritty@${VERSIONS[alacritty]}"
-  )
-
-  # Install brew packages
-  for package in "${brew_packages[@]}"; do
-    local base_package="${package%@*}"
-    local version="${package#*@}"
-
-    if ! brew_package_installed "$base_package"; then
-      log_info "Installing $base_package@$version..."
-      if [ "$version" == "$base_package" ]; then
-        brew install "$base_package"
-      else
-        brew install "$base_package@$version"
-      fi
-    else
-      local installed_version=$(brew list --versions "$base_package" | awk '{print $2}')
-      if [ "$version" != "$base_package" ] && [ "$installed_version" != "$version" ]; then
-        log_info "Updating $base_package to version $version..."
-        brew upgrade "$base_package@$version"
-      else
-        log_skip "$base_package already installed at correct version"
-      fi
-    fi
-  done
-
-  # Install cask packages
-  for package in "${cask_packages[@]}"; do
-    local base_package="${package%@*}"
-    local version="${package#*@}"
-
-    if ! brew_cask_installed "$base_package"; then
-      log_info "Installing cask $base_package@$version..."
-      brew install --cask "$base_package"
-    else
-      local installed_version=$(brew info --cask "$base_package" | grep "${base_package}:" | awk '{print $3}')
-      if [ "$version" != "$base_package" ] && [ "$installed_version" != "$version" ]; then
-        log_info "Updating $base_package to version $version..."
-        brew upgrade --cask "$base_package"
-      else
-        log_skip "Cask $base_package already installed at correct version"
-      fi
-    fi
-  done
-}
-
-# Install Ubuntu packages with version pinning
-install_ubuntu_packages() {
-  log_info "Checking Ubuntu packages..."
-
-  if [ ! -f "/var/cache/apt/pkgcache.bin" ] || [ "$(find /var/cache/apt/pkgcache.bin -mmin +60)" ]; then
-    log_info "Updating package list..."
-    sudo apt-get update
-  fi
-
-  local apt_packages=(
-    "build-essential"
-    "curl"
-    "wget"
-    "git"
-    "zsh"
-    "gcc"
-    "g++"
-    "unzip"
-    "python3-pip"
-    "fzf"
-    "ripgrep"
-    "fd-find"
-  )
-
-  for package in "${apt_packages[@]}"; do
-    if ! apt_package_installed "$package"; then
-      log_info "Installing $package..."
-      sudo apt-get install -y "$package"
-    else
-      log_skip "$package already installed"
-    fi
-  done
-
-  # Install specific versioned tools
-  if ! command_exists direnv || [[ $(direnv version) != "${VERSIONS[direnv]}" ]]; then
-    log_info "Installing direnv ${VERSIONS[direnv]}..."
-    curl -sfL "https://github.com/direnv/direnv/releases/download/v${VERSIONS[direnv]}/direnv.linux-amd64" -o "$HOME/.local/bin/direnv"
-    chmod +x "$HOME/.local/bin/direnv"
-  else
-    log_skip "direnv already installed at correct version"
-  fi
-
-  # Install brew packages
-  local brew_packages=(
-    "neovim@${VERSIONS[neovim]}"
-    "go@${VERSIONS[go]}"
-    "lazygit@${VERSIONS[lazygit]}"
-    "kubectl@${VERSIONS[kubectl]}"
-    "kubectx@${VERSIONS[kubectx]}"
-  )
-
-  for package in "${brew_packages[@]}"; do
-    local base_package="${package%@*}"
-    local version="${package#*@}"
-
-    if ! brew_package_installed "$base_package"; then
-      log_info "Installing $base_package@$version via brew..."
-      brew install "$base_package@$version"
-    else
-      local installed_version=$(brew list --versions "$base_package" | awk '{print $2}')
-      if [ "$version" != "$base_package" ] && [ "$installed_version" != "$version" ]; then
-        log_info "Updating $base_package to version $version..."
-        brew upgrade "$base_package@$version"
-      else
-        log_skip "$base_package already installed at correct version via brew"
-      fi
-    fi
-  done
-}
-
-# Install common dependencies
-install_common_deps() {
-  log_info "Checking common dependencies..."
-
-  # Install pure prompt with version
-  git_clone_or_pull "https://github.com/sindresorhus/pure.git" "$HOME/.zsh/pure" "${VERSIONS[pure]}"
-
-  # Install alacritty themes
-  git_clone_or_pull "https://github.com/alacritty/alacritty-theme" "$XDG_CONFIG_HOME/alacritty/themes"
-
-  local fonts_dir="$HOME/.local/share/fonts"
-  local fonts_updated=false
-
-  for font in "$DOTFILES_DIR"/fonts/UbuntuMono*; do
-    local font_name=$(basename "$font")
-    if [ ! -f "$fonts_dir/$font_name" ] || ! cmp -s "$font" "$fonts_dir/$font_name"; then
-      log_info "Copying font: $font_name"
-      cp "$font" "$fonts_dir/"
-      fonts_updated=true
-    else
-      log_skip "Font already exists: $font_name"
-    fi
-  done
-
-  if [[ "$1" == "linux" ]] && [ "$fonts_updated" = true ]; then
-    log_info "Updating font cache..."
-    fc-cache -f -v
-  fi
-
-  if [[ "$1" == "macos" ]] && [ "$fonts_updated" = true ]; then
-    log_info "Copying fonts to Library/Fonts for macOS..."
-    local mac_fonts_dir="$HOME/Library/Fonts"
-    for font in "$DOTFILES_DIR"/fonts/UbuntuMono*; do
-      local font_name=$(basename "$font")
-      if [ ! -f "$mac_fonts_dir/$font_name" ] || ! cmp -s "$font" "$mac_fonts_dir/$font_name"; then
-        cp "$font" "$mac_fonts_dir/"
-        log_info "Copied font: $font_name to $mac_fonts_dir"
-      else
-        log_skip "Font already exists in $mac_fonts_dir: $font_name"
-      fi
-    done
-  fi
-
-  # Install specific version of pynvim
-  if ! python3 -m pip list | grep -q "pynvim"; then
-    log_info "installing uv..."
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    log_info "Installing pynvim..."
-    uv tool install --upgrade pynvim
-  else
-    log_skip "pynvim already installed"
-  fi
-}
-
-# Set zsh as default shell
-set_zsh_default() {
-  if [[ $SHELL != *"zsh"* ]]; then
-    log_info "Setting zsh as default shell..."
-    chsh -s "$(which zsh)"
-  else
-    log_skip "zsh is already the default shell"
-  fi
-}
-
-# Main installation function
-main() {
-  local os_type
-  os_type=$(detect_os)
-
-  log_info "Detected OS: $os_type"
-
-  # Create necessary directories
-  create_directories
-
-  # Install Homebrew (for both OS types)
-  install_homebrew "$os_type"
-
-  # OS-specific installations
-  case "$os_type" in
-  "macos")
-    install_macos_packages
-    ;;
-  "ubuntu")
-    install_ubuntu_packages
-    ;;
+detect_platform() {
+  case "$(uname -s)" in
+  Darwin) OS="macos" ;;
+  Linux) OS="linux" ;;
   *)
-    log_error "Unsupported OS: $os_type"
+    log_error "Unsupported OS: $(uname -s)"
     exit 1
     ;;
   esac
 
-  # Install common dependencies
-  install_common_deps "$os_type"
-
-  # Create symlinks
-  create_symlinks
-
-  # Set zsh as default shell
-  set_zsh_default
-
-  log_info "Setup complete! Please restart your terminal."
+  case "$(uname -m)" in
+  x86_64 | amd64) ARCH="amd64" ;;
+  arm64 | aarch64) ARCH="arm64" ;;
+  *)
+    log_error "Unsupported architecture: $(uname -m)"
+    exit 1
+    ;;
+  esac
 }
 
-# Run the script
+# ~~~~~~~~~~~~~~~ Config files ~~~~~~~~~~~~~~~~~~~~~~~~
+
+link() {
+  local source="$DOTFILES_DIR/$1" target="$2" backup
+
+  if [ -L "$target" ] && [ "$(readlink "$target")" = "$source" ]; then
+    log_skip "$target already linked"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$target")" || return 1
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    backup="$target.backup.$(date +%Y%m%d%H%M%S)"
+    mv "$target" "$backup" || return 1
+    log_warn "Moved existing $target to $backup"
+  fi
+  ln -s "$source" "$target" && log_info "Linked $target"
+}
+
+link_configs() {
+  local rc=0
+  link .inputrc "$HOME/.inputrc" || rc=1
+  link .tmux.conf "$HOME/.tmux.conf" || rc=1
+  link alacritty.toml "$CONFIG_DIR/alacritty/alacritty.toml" || rc=1
+  link nvim "$CONFIG_DIR/nvim" || rc=1
+
+  if [ "$TARGET_SHELL" = "zsh" ]; then
+    link .zprofile "$HOME/.zprofile" || rc=1
+    link .zshrc "$HOME/.zshrc" || rc=1
+  else
+    link .bash_profile "$HOME/.bash_profile" || rc=1
+    link .bashrc "$HOME/.bashrc" || rc=1
+  fi
+  return $rc
+}
+
+# ~~~~~~~~~~~~~~~ macOS ~~~~~~~~~~~~~~~~~~~~~~~~
+
+load_homebrew() {
+  local brew
+  for brew in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    if [ -x "$brew" ]; then
+      eval "$("$brew" shellenv)"
+      return 0
+    fi
+  done
+  command_exists brew
+}
+
+install_homebrew() {
+  if load_homebrew; then
+    log_skip "Homebrew already installed"
+    return 0
+  fi
+  log_info "Installing Homebrew..."
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  load_homebrew
+}
+
+install_macos_packages() {
+  local rc=0 package
+  local packages=(
+    neovim tree-sitter-cli fzf ripgrep fd bat tmux direnv lazygit gh go
+    kubernetes-cli kubectx newsboat gnupg reattach-to-user-namespace
+    # AI tools
+    node uv jq yq shellcheck tree poppler
+  )
+
+  if [ "$TARGET_SHELL" = "bash" ]; then
+    # macOS ships bash 3.2, which is too old for bash-completion@2
+    packages+=(bash bash-completion@2 starship)
+  else
+    packages+=(zsh-completions)
+  fi
+
+  # Also upgrades packages that are installed but outdated
+  for package in "${packages[@]}"; do
+    brew install "$package" || {
+      log_error "Could not install $package"
+      rc=1
+    }
+  done
+  return $rc
+}
+
+# Homebrew disabled its alacritty cask, so use the official disk image
+install_macos_alacritty() {
+  local app="/Applications/Alacritty.app" tmp rc=0
+  if [ -d "$app" ]; then
+    log_skip "Alacritty already installed"
+    return 0
+  fi
+
+  log_info "Installing Alacritty $ALACRITTY_VERSION..."
+  tmp="$(mktemp -d)" || return 1
+  if curl -fsSL "https://github.com/alacritty/alacritty/releases/download/v$ALACRITTY_VERSION/Alacritty-v$ALACRITTY_VERSION.dmg" -o "$tmp/alacritty.dmg" &&
+    hdiutil attach -quiet -nobrowse -mountpoint "$tmp/mount" "$tmp/alacritty.dmg"; then
+    cp -R "$tmp/mount/Alacritty.app" /Applications/ || rc=1
+    # Never delete the folder while the image is still mounted inside it
+    hdiutil detach -quiet "$tmp/mount" || return 1
+  else
+    rc=1
+  fi
+  rm -rf "$tmp"
+  return $rc
+}
+
+# ~~~~~~~~~~~~~~~ Linux ~~~~~~~~~~~~~~~~~~~~~~~~
+
+install_linux_packages() {
+  local package missing=()
+  local packages=(
+    build-essential curl wget git unzip tmux alacritty fontconfig
+    fd-find bat wl-clipboard xclip gnupg newsboat
+    # AI tools. bubblewrap and socat are used by Claude Code's sandbox.
+    jq shellcheck tree poppler-utils python3-venv bubblewrap socat
+  )
+
+  if [ "$TARGET_SHELL" = "zsh" ]; then
+    packages+=(zsh)
+  else
+    packages+=(bash-completion)
+  fi
+
+  if ! command_exists apt-get; then
+    log_warn "No apt on this system. Install the equivalents of these yourself: ${packages[*]}"
+    return 1
+  fi
+
+  for package in "${packages[@]}"; do
+    dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q "ok installed" || missing+=("$package")
+  done
+
+  if [ ${#missing[@]} -eq 0 ]; then
+    log_skip "apt packages already installed"
+  else
+    log_info "Installing with apt: ${missing[*]}"
+    sudo apt-get update || log_warn "apt-get update failed, using the existing package lists"
+    sudo apt-get install -y "${missing[@]}" || return 1
+  fi
+
+  # Debian and Ubuntu rename these two
+  if command_exists fdfind; then ln -sfn "$(command -v fdfind)" "$BIN_DIR/fd"; fi
+  if command_exists batcat; then ln -sfn "$(command -v batcat)" "$BIN_DIR/bat"; fi
+}
+
+# install_release <name> <version> <url> <path>...
+# Unpacks a release into ~/.local/opt/<name> and links each <path> inside it
+# into ~/.local/bin. A url that isn't a tarball is a single binary, saved as the
+# first <path>.
+install_release() {
+  local name="$1" version="$2" url="$3" dest="$OPT_DIR/$1" tmp path
+  shift 3
+
+  if [ "$(cat "$dest/.version" 2>/dev/null)" = "$version" ]; then
+    log_skip "$name $version already installed"
+  else
+    log_info "Installing $name $version..."
+    tmp="$(mktemp -d "$OPT_DIR/.$name.XXXXXX")" || return 1
+    if ! fetch_release "$url" "$tmp" "$1"; then
+      rm -rf "$tmp"
+      return 1
+    fi
+    for path in "$@"; do
+      if [ ! -x "$tmp/$path" ]; then
+        log_error "$name: $path is missing from the download"
+        rm -rf "$tmp"
+        return 1
+      fi
+    done
+    echo "$version" >"$tmp/.version"
+    chmod 755 "$tmp"
+    rm -rf "$dest"
+    mv "$tmp" "$dest" || return 1
+  fi
+
+  for path in "$@"; do
+    ln -sfn "$dest/$path" "$BIN_DIR/$(basename "$path")" || return 1
+  done
+}
+
+fetch_release() {
+  local url="$1" dir="$2" file="$3"
+  case "$url" in
+  *.tar.gz)
+    curl -fsSL --retry 3 "$url" -o "$dir/.download" &&
+      tar -xzf "$dir/.download" -C "$dir" &&
+      rm -f "$dir/.download"
+    ;;
+  *.gz)
+    curl -fsSL --retry 3 "$url" -o "$dir/$file.gz" &&
+      gunzip "$dir/$file.gz" &&
+      chmod +x "$dir/$file"
+    ;;
+  *)
+    curl -fsSL --retry 3 "$url" -o "$dir/$file" && chmod +x "$dir/$file"
+    ;;
+  esac
+}
+
+install_linux_releases() {
+  local gh="https://github.com" triple="x86_64" x64="x86_64" node_arch="x64" node
+  if [ "$ARCH" = "arm64" ]; then
+    triple="aarch64" x64="arm64" node_arch="arm64"
+  fi
+  node="node-v$NODE_VERSION-linux-$node_arch"
+
+  step neovim install_release neovim "$NEOVIM_VERSION" \
+    "$gh/neovim/neovim/releases/download/v$NEOVIM_VERSION/nvim-linux-$x64.tar.gz" \
+    "nvim-linux-$x64/bin/nvim"
+  step tree-sitter install_release tree-sitter "$TREE_SITTER_VERSION" \
+    "$gh/tree-sitter/tree-sitter/releases/download/v$TREE_SITTER_VERSION/tree-sitter-linux-$node_arch.gz" tree-sitter
+  step fzf install_release fzf "$FZF_VERSION" \
+    "$gh/junegunn/fzf/releases/download/v$FZF_VERSION/fzf-$FZF_VERSION-linux_$ARCH.tar.gz" fzf
+  step ripgrep install_release ripgrep "$RIPGREP_VERSION" \
+    "$gh/BurntSushi/ripgrep/releases/download/$RIPGREP_VERSION/ripgrep-$RIPGREP_VERSION-$triple-unknown-linux-musl.tar.gz" \
+    "ripgrep-$RIPGREP_VERSION-$triple-unknown-linux-musl/rg"
+  step go install_release go "$GO_VERSION" \
+    "https://go.dev/dl/go$GO_VERSION.linux-$ARCH.tar.gz" go/bin/go go/bin/gofmt
+  step node install_release node "$NODE_VERSION" \
+    "https://nodejs.org/dist/v$NODE_VERSION/$node.tar.gz" \
+    "$node/bin/node" "$node/bin/npm" "$node/bin/npx"
+  # Put `npm install -g` commands in ~/.local/bin, where they survive upgrades
+  if [ -d "$OPT_DIR/node/$node/lib/node_modules/npm" ]; then
+    # npm expands ${HOME} itself
+    # shellcheck disable=SC2016
+    echo 'prefix=${HOME}/.local' >"$OPT_DIR/node/$node/lib/node_modules/npm/npmrc"
+  fi
+  step uv install_release uv "$UV_VERSION" \
+    "$gh/astral-sh/uv/releases/download/$UV_VERSION/uv-$triple-unknown-linux-musl.tar.gz" \
+    "uv-$triple-unknown-linux-musl/uv" "uv-$triple-unknown-linux-musl/uvx"
+  step gh install_release gh "$GH_VERSION" \
+    "$gh/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_$ARCH.tar.gz" \
+    "gh_${GH_VERSION}_linux_$ARCH/bin/gh"
+  step lazygit install_release lazygit "$LAZYGIT_VERSION" \
+    "$gh/jesseduffield/lazygit/releases/download/v$LAZYGIT_VERSION/lazygit_${LAZYGIT_VERSION}_linux_$x64.tar.gz" lazygit
+  step direnv install_release direnv "$DIRENV_VERSION" \
+    "$gh/direnv/direnv/releases/download/v$DIRENV_VERSION/direnv.linux-$ARCH" direnv
+  step yq install_release yq "$YQ_VERSION" \
+    "$gh/mikefarah/yq/releases/download/v$YQ_VERSION/yq_linux_$ARCH" yq
+  step kubectl install_release kubectl "$KUBECTL_VERSION" \
+    "https://dl.k8s.io/release/v$KUBECTL_VERSION/bin/linux/$ARCH/kubectl" kubectl
+  step kubectx install_release kubectx "$KUBECTX_VERSION" \
+    "$gh/ahmetb/kubectx/releases/download/v$KUBECTX_VERSION/kubectx_v${KUBECTX_VERSION}_linux_$x64.tar.gz" kubectx
+  step kubens install_release kubens "$KUBECTX_VERSION" \
+    "$gh/ahmetb/kubectx/releases/download/v$KUBECTX_VERSION/kubens_v${KUBECTX_VERSION}_linux_$x64.tar.gz" kubens
+
+  if [ "$TARGET_SHELL" = "bash" ]; then
+    step starship install_release starship "$STARSHIP_VERSION" \
+      "$gh/starship/starship/releases/download/v$STARSHIP_VERSION/starship-$triple-unknown-linux-musl.tar.gz" starship
+  fi
+}
+
+# ~~~~~~~~~~~~~~~ Both platforms ~~~~~~~~~~~~~~~~~~~~~~~~
+
+install_alacritty_themes() {
+  local dest="$CONFIG_DIR/alacritty/themes"
+  if [ -d "$dest/.git" ]; then
+    git -C "$dest" pull --ff-only --quiet
+  else
+    log_info "Cloning Alacritty themes..."
+    git clone --quiet --depth 1 https://github.com/alacritty/alacritty-theme "$dest"
+  fi
+}
+
+install_pure() {
+  local dest="$HOME/.zsh/pure"
+  if [ ! -d "$dest/.git" ]; then
+    log_info "Cloning the pure prompt..."
+    git clone --quiet https://github.com/sindresorhus/pure.git "$dest" || return 1
+  fi
+  if [ "$(git -C "$dest" describe --tags --exact-match 2>/dev/null)" = "v$PURE_VERSION" ]; then
+    log_skip "pure $PURE_VERSION already installed"
+    return 0
+  fi
+  git -C "$dest" fetch --quiet --tags && git -C "$dest" checkout --quiet "v$PURE_VERSION"
+}
+
+install_fonts() {
+  local dest="$HOME/.local/share/fonts" font changed=false
+  [ "$OS" = "macos" ] && dest="$HOME/Library/Fonts"
+  mkdir -p "$dest" || return 1
+
+  for font in "$DOTFILES_DIR"/fonts/*.ttf; do
+    if ! cmp -s "$font" "$dest/$(basename "$font")"; then
+      cp "$font" "$dest/" || return 1
+      changed=true
+    fi
+  done
+
+  if [ "$changed" = false ]; then
+    log_skip "Fonts already installed"
+    return 0
+  fi
+  log_info "Installed fonts to $dest"
+  if [ "$OS" = "linux" ]; then fc-cache -f; fi
+}
+
+install_pynvim() {
+  log_info "Installing pynvim..."
+  uv tool install --quiet --upgrade pynvim
+}
+
+login_shell() {
+  if [ "$OS" = "macos" ]; then
+    dscl . -read "/Users/$(id -un)" UserShell | awk '{print $2}'
+  else
+    getent passwd "$(id -un)" | cut -d: -f7
+  fi
+}
+
+set_login_shell() {
+  local path current
+  if [ "$OS" = "macos" ] && [ "$TARGET_SHELL" = "zsh" ]; then
+    path="/bin/zsh"
+  elif [ "$OS" = "macos" ]; then
+    path="$(brew --prefix)/bin/bash"
+  elif [ -x "/bin/$TARGET_SHELL" ]; then
+    path="/bin/$TARGET_SHELL"
+  else
+    path="$(command -v "$TARGET_SHELL")"
+  fi
+
+  if [ ! -x "$path" ]; then
+    log_error "$TARGET_SHELL is not installed"
+    return 1
+  fi
+
+  current="$(login_shell)"
+  if [ "$current" = "$path" ] || [ "$current" = "/usr$path" ]; then
+    log_skip "Login shell is already $current"
+    return 0
+  fi
+
+  if ! grep -qxF "$path" /etc/shells; then
+    echo "$path" | sudo tee -a /etc/shells >/dev/null || return 1
+  fi
+  log_info "Changing login shell from $current to $path"
+  chsh -s "$path"
+}
+
+# ~~~~~~~~~~~~~~~ Main ~~~~~~~~~~~~~~~~~~~~~~~~
+
+main() {
+  local links_only=false
+  TARGET_SHELL="$DEFAULT_SHELL"
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --shell)
+      TARGET_SHELL="${2:-}"
+      shift
+      ;;
+    --shell=*) TARGET_SHELL="${1#*=}" ;;
+    --links-only) links_only=true ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      log_error "Unknown option: $1"
+      usage >&2
+      exit 2
+      ;;
+    esac
+    [ $# -gt 0 ] && shift
+  done
+
+  case "$TARGET_SHELL" in
+  bash | zsh) ;;
+  *)
+    log_error "--shell must be bash or zsh"
+    exit 2
+    ;;
+  esac
+
+  detect_platform
+  log_info "Setting up $TARGET_SHELL on $OS ($ARCH)"
+
+  # Link first, so a failed install never leaves the machine unconfigured
+  step "config links" link_configs
+
+  if [ "$links_only" = false ]; then
+    mkdir -p "$BIN_DIR" "$OPT_DIR"
+    export PATH="$BIN_DIR:$PATH"
+
+    if [ "$OS" = "macos" ]; then
+      step "Homebrew" install_homebrew
+      step "Homebrew packages" install_macos_packages
+      step "Alacritty" install_macos_alacritty
+    else
+      step "system packages" install_linux_packages
+      install_linux_releases
+    fi
+
+    step "Alacritty themes" install_alacritty_themes
+    if [ "$TARGET_SHELL" = "zsh" ]; then step "pure prompt" install_pure; fi
+    step "fonts" install_fonts
+    step "pynvim" install_pynvim
+    step "login shell" set_login_shell
+  fi
+
+  if [ ${#FAILED[@]} -gt 0 ]; then
+    log_error "Finished, but these steps failed:"
+    printf '  - %s\n' "${FAILED[@]}" >&2
+    log_error "Fix the cause and re-run ./setup, finished steps are skipped"
+    exit 1
+  fi
+  log_info "Setup complete. Log out and back in to pick up the new shell and PATH."
+}
+
 main "$@"
